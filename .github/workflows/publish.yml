@@ -26,6 +26,7 @@ jobs:
           goos: ${{ matrix.goos }}
           goarch: ${{ matrix.goarch }}
           binary_name: "pubsub-sub-bench"
+          goversion: "1.25"
           sha256sum: true
           asset_name: pubsub-sub-bench-${{ matrix.goos }}-${{ matrix.goarch }}
           build_command: "make build"
