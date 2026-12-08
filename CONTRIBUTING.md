@@ -4,7 +4,7 @@ We treat this repo as "Open Source" within Redis: anyone who clears the bar belo
 
 ## Local setup
 
-This is a Go project. You need Go 1.23 or later (Go 1.24 recommended).
+This is a Go project. You need Go 1.25 or later.
 
 ```bash
 git clone git@github.com:redis-performance/pubsub-sub-bench.git
@@ -84,3 +84,13 @@ This generates throwaway test certs, starts a dockerized TLS-only Redis, runs th
 - At least one maintainer approval is required before merge.
 - CI must be green.
 - Maintainers may request changes or close PRs that do not meet the bar — this is normal and not personal.
+
+For the named-group and topology matrix, use a local Redis build verified to
+support `tls-groups` and OpenSSL with X25519MLKEM768:
+
+```bash
+REDIS_SERVER=/absolute/path/to/redis-server REQUIRE_TLS_GROUPS=1 make test-integration
+```
+
+This mode owns disposable per-test ports, processes, and CA fixtures, and does
+not require Docker. See the README TLS validation section for coverage limits.

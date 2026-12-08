@@ -5,7 +5,7 @@ jobs:
   test:
     strategy:
       matrix:
-        go-version: [1.23.x, 1.24.x]
+        go-version: [1.25.x]
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
 
@@ -48,7 +48,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: 1.24.x
+        go-version: 1.25.x
 
     - name: Cache Go modules
       uses: actions/cache@v5
@@ -56,9 +56,38 @@ jobs:
         path: |
           ~/.cache/go-build
           ~/go/pkg/mod
-        key: ${{ runner.os }}-go-1.24.x-${{ hashFiles('**/go.sum') }}
+        key: ${{ runner.os }}-go-1.25.x-${{ hashFiles('**/go.sum') }}
         restore-keys: |
-          ${{ runner.os }}-go-1.24.x-
+          ${{ runner.os }}-go-1.25.x-
 
     - name: Run TLS integration tests against a real, dockerized Redis
       run: make test-integration
+
+  tls-named-groups:
+    runs-on: ubuntu-latest
+    container: golang:1.25-trixie@sha256:2c4c60ef415fbfa5e90300722293bef36c5e63fae17570ce18f580af933dbd73
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build a Redis fixture with TLS group control
+        env:
+          REDIS_REV: 58954a2c900ad7456b1e65365e450a059faee9e4
+          REDIS_SHA256: 1a49de30ab86228c77fa68555ed4421e7b88e40cc27c791e0c2ae7ad74fe1873
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends libssl-dev openssl pkg-config
+          pkg-config --atleast-version=3.5 openssl
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL "https://codeload.github.com/redis/redis/tar.gz/$REDIS_REV" -o redis.tar.gz
+          echo "$REDIS_SHA256  redis.tar.gz" | sha256sum --check
+          tar -xzf redis.tar.gz
+          make -C "redis-$REDIS_REV" -j2 BUILD_TLS=yes MALLOC=libc OPTIMIZATION=-O2 redis-server
+          make -C "redis-$REDIS_REV" -j2 BUILD_TLS=yes MALLOC=libc OPTIMIZATION=-O2 redis-cli
+          echo "REDIS_SERVER=$RUNNER_TEMP/redis-$REDIS_REV/src/redis-server" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/redis-$REDIS_REV/src" >> "$GITHUB_PATH"
+          openssl version
+      - name: Test negotiated groups and Redis connection paths
+        env:
+          REQUIRE_TLS_GROUPS: "1"
+        run: make test-integration

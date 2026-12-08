@@ -57,6 +57,11 @@
 # until this process exits (which happens naturally once cleanup() returns).
 set -euo pipefail
 
+# Native fixtures own fresh ports, per-test certificates, and process cleanup.
+if [[ -n "${REDIS_SERVER:-}" ]]; then
+    exec "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LOCK_FILE="$REPO_ROOT/testdata/tls/.integration-test.lock"

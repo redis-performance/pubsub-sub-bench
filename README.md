@@ -64,6 +64,8 @@ wget -c https://github.com/redis-performance/pubsub-sub-bench/releases/latest/do
 
 ### Installation in a Golang env
 
+Go 1.25 or later is required (including for the Docker build and release binaries).
+
 To install the benchmark utility with a Go Env do as follow:
 
 `go get` and then `go install`:
@@ -140,6 +142,14 @@ Usage of ./pubsub-sub-bench:
     	Number of seconds to run the test, after receiving the first message. Mutually exclusive with --messages.
   -tls
     	Enable TLS when connecting to Redis.
+  -tls-groups string
+        Comma-separated named groups: X25519, X25519MLKEM768 (requires verified TLS).
+  -tls-version string
+        Exact TLS version: TLSv1.3 or TLSv1.2. Groups/suite require TLSv1.3.
+  -tls-ciphersuites string
+        One expected TLS 1.3 suite, checked after negotiation.
+  -tls-percentiles string
+        Handshake latency percentiles (default 50,99,99.9); insufficient samples report N/A.
   -tls_ca string
     	CA cert file to verify the Redis server certificate, used in conjunction with --tls.
   -tls_cert string
@@ -253,3 +263,144 @@ For mutual TLS (client certificate required by the server), also pass `--tls_cer
 ```
 
 Use `--tls_insecure_skip_verify` to skip server certificate verification (not recommended outside of local testing).
+
+### TLS 1.3 classical versus hybrid benchmarks (Go client)
+
+These options apply to the **Go executable only**. The `js/node-redis` and
+`js/ioredis` clients do not implement these flags or handshake reports.
+`--tls-groups X25519` selects classical key exchange;
+`--tls-groups X25519MLKEM768` selects hybrid key exchange. A singleton list cannot
+fall back to the other group. A comma-separated list intentionally permits any
+listed group and is unsuitable for an isolated classical/hybrid comparison.
+Explicit groups or suites imply exact TLS 1.3 unless an incompatible version is
+specified, which fails. `--tls-version TLSv1.3` sets both version bounds.
+Unsupported names, duplicate groups/percentiles and TLS flags without `--tls`
+fail before dialing. Named-group/suite benchmarks reject
+`--tls_insecure_skip_verify`; ordinary TLS retains that existing option.
+
+Use an **existing server** configured with a verified classical certificate,
+TLS 1.3, both groups enabled, and exactly `TLS_AES_128_GCM_SHA256` as its TLS 1.3
+suite. Verify the actual Redis build supports `tls-groups`; a TLS-capable Redis
+or OpenSSL version number alone is not evidence. The server administrator can
+provide `CONFIG GET tls-groups tls-protocols tls-ciphersuites` output. For
+independent negotiation evidence, run each arm against a single-group endpoint
+or retain server instrumentation/handshake captures. Keep certificate, suite,
+server build, topology and workload fixed between arms. Go cannot set TLS 1.3
+cipher suites: `--tls-ciphersuites` **checks the negotiated suite** and closes
+mismatched connections before issuing Redis commands. It accepts one of
+`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, or
+`TLS_CHACHA20_POLY1305_SHA256`.
+
+The following Bash commands run matched subscribers and publishers against that
+server. Set paths and endpoint once; use the same files for both arms. Omit the
+client cert/key pair only if the server does not require mTLS.
+
+```bash
+HOST=redis.example.test
+PORT=6380
+CA=/path/to/ca.crt
+CERT=/path/to/client.crt
+KEY=/path/to/client.key
+
+transport=(--host "$HOST" --port "$PORT" --tls --tls_ca "$CA"
+  --tls_cert "$CERT" --tls_key "$KEY" --tls-version TLSv1.3
+  --tls-ciphersuites TLS_AES_128_GCM_SHA256 --tls-percentiles 50,99,99.9)
+workload=(--channel-minimum 1 --channel-maximum 1
+  --min-number-channels-per-subscriber 1 --max-number-channels-per-subscriber 1
+  --subscriber-prefix 'tlsbench:{matched}:' --rand-seed 12345 --pool_size 16
+  --data-size 128 --measure-rtt-latency)
+
+for group in X25519 X25519MLKEM768; do
+  ./pubsub-sub-bench "${transport[@]}" "${workload[@]}" \
+    --tls-groups "$group" --mode subscribe --clients 16 --test-time 30 \
+    --min-reconnect-interval 0 --max-reconnect-interval 0 \
+    --json-out-file "steady-$group-subscriber.json" &
+  subscriber_pid=$!
+  ./pubsub-sub-bench "${transport[@]}" "${workload[@]}" \
+    --tls-groups "$group" --mode publish --clients 4 --rps 1000 --rps-burst 4 \
+    --test-time 40 --json-out-file "steady-$group-publisher.json"
+  wait "$subscriber_pid"
+done
+```
+
+Publishers run longer because subscriber `--test-time` starts after the first
+message. Startup messages can be lost before subscription acknowledgement;
+Pub/Sub does not queue them. Existing per-message timing is retained, with
+publisher millisecond timestamps converted to microseconds before subtraction.
+The flag calls this RTT, but it measures publisher-to-subscriber delivery delay
+and requires synchronized clocks when processes run on different machines.
+
+For **bounded subscriber churn**, repeat the same pair with subscriber
+`--min-reconnect-interval 1000 --max-reconnect-interval 1000` and separate
+`churn-$group-*.json` files. Every scheduled reconnect closes the old Pub/Sub
+socket and subscribes the new socket to the complete channel set, including
+single-channel subscriptions. Idle subscribers also reconnect. Compare delivery
+rate, delay and handshake cost; reconnect gaps can lose messages. Keep the
+publisher steady. Neither new pool connections nor a physical handshake is
+inferred to be a logical reconnect.
+
+For **Redis OSS Cluster**, add `--oss-cluster-api-distribute-subscribers` to both
+processes and choose a TLS seed node. Every advertised node address must be
+reachable and covered by its certificate. For **sharded Pub/Sub**, also change
+`subscribe`/`publish` to `ssubscribe`/`spublish`; keep the hash tag shown above so
+all channels assigned to a connection share a slot. The existing client selects
+a master using its first channel; arbitrary cross-slot channel sets and
+resharding during the run are not handled by this benchmark. Run each topology
+as its own matched pair.
+
+All TLS sockets use one shared recorder, including initial PING/control
+connections, cluster discovery, node clients, publisher pool expansion,
+subscriber creation and automatic/scheduled replacement sockets. No measurement
+runs per successful Redis command. Omitting `--tls-groups` keeps Go's ordinary
+TLS negotiation defaults while still recording handshakes. Plaintext retains the
+standard go-redis dialer and produces no TLS report.
+
+Text reports and the JSON `TLS` object separate requested settings from the
+first negotiated protocol, suite, group and certificate key algorithm. This is
+first-connection evidence, not a per-node negotiation inventory. The recorder
+counts actual full/resumed/failed handshakes, TCP failures and suite mismatches;
+Go's client session cache is disabled, so these runs normally use full
+handshakes. Suite mismatches are completed handshakes rejected by the subsequent
+suite check, not failed TLS protocol handshakes. `RedisError` identifies a terminal
+Redis error response separately; `Error` preserves the terminal failure text.
+Workers and clients stop before final reporting, including on SIGINT/SIGTERM or
+terminal errors. Invalid configuration cannot produce handshake samples.
+
+Latency is TLS handshake wall time in microseconds, excluding TCP dialing and
+Redis AUTH/commands. Percentiles use successful handshakes and report `N/A`
+(JSON `null`) when sample resolution is insufficient: p99 needs at least 100
+samples and p99.9 at least 1,000. Full/resumed outcomes are counted separately;
+the latency distribution combines them. One-second outcome buckets retain a
+60-second window ending at the most recent handshake; older omitted outcomes
+are counted in the report, while lifetime totals remain complete. These are final reports,
+not a live one-second telemetry stream. The CLI's **Logical Connect Rate** is
+an application counter, not a TCP/TLS handshake rate.
+
+JSON also records workload settings, Go/tool and go-redis versions, architecture,
+session policy and each discovered node's `INFO server` (or an explicit
+unavailable reason). Archive server crypto library/provider versions, server
+architecture/build, certificate signature details, TLS configuration, and
+session/ticket policy alongside results; these are not all exposed by Redis
+`INFO`. Never label a hybrid run verified solely from its requested flags.
+
+### TLS integration validation
+
+`make test` runs Go unit tests with the race detector. `make test-integration`
+retains the disposable Docker TLS harness. A local TLS-enabled Redis binary can
+instead run the existing tests plus isolated real-server topology/group tests:
+
+```bash
+REDIS_SERVER=/absolute/path/to/redis-server REQUIRE_TLS_GROUPS=1 make test-integration
+```
+
+Native tests create fresh CA/certificates, temporary data directories and ports,
+and terminate only their own Redis processes. The group matrix enforces the
+same server suite, checks `tls-groups`, and exercises both singleton groups,
+incompatible peers, subscriber/publisher/control paths, single-master and
+three-master cluster discovery, standard/sharded delivery, pool expansion,
+server-forced and idle reconnects, and CLI error reports.
+`REQUIRE_TLS_GROUPS=1` fails unsupported server builds instead of skipping the
+matrix. CI runs both the native group matrix and the existing Docker certificate
+and ordinary-TLS CLI tests. Local runs without `REDIS_SERVER` skip the native
+topology tests. Failover/resharding and performance claims require
+separate workload runs; these tests establish correctness, not a speedup.

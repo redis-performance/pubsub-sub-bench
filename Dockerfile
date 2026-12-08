@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for pubsub-sub-bench
 # Stage 1: Build environment
-FROM golang:1.24-alpine AS builder
+FROM golang:1.25-alpine AS builder
 
 # Install git for build-time Git variables and ca-certificates
 RUN apk add --no-cache git ca-certificates

@@ -3,23 +3,29 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"log"
 	"math"
 	"math/rand"
+	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
 	hdrhistogram "github.com/HdrHistogram/hdrhistogram-go"
+	"github.com/RedisLabs/pubsub-sub-bench/internal/tlsbench"
 	redis "github.com/redis/go-redis/v9"
 	"golang.org/x/time/rate"
 )
@@ -44,23 +50,27 @@ var totalConnects uint64
 var clusterSlicesMu sync.Mutex
 
 type testResult struct {
-	StartTime             int64     `json:"StartTime"`
-	Duration              float64   `json:"Duration"`
-	Mode                  string    `json:"Mode"`
-	MessageRate           float64   `json:"MessageRate"`
-	TotalMessages         uint64    `json:"TotalMessages"`
-	TotalSubscriptions    int       `json:"TotalSubscriptions"`
-	ChannelMin            int       `json:"ChannelMin"`
-	ChannelMax            int       `json:"ChannelMax"`
-	SubscribersPerChannel int       `json:"SubscribersPerChannel"`
-	MessagesPerChannel    int64     `json:"MessagesPerChannel"`
-	MessageRateTs         []float64 `json:"MessageRateTs"`
-	OSSDistributedSlots   bool      `json:"OSSDistributedSlots"`
-	Addresses             []string  `json:"Addresses"`
+	RedisError            bool              `json:"RedisError,omitempty"`
+	StartTime             int64             `json:"StartTime"`
+	Duration              float64           `json:"Duration"`
+	Mode                  string            `json:"Mode"`
+	MessageRate           float64           `json:"MessageRate"`
+	TotalMessages         uint64            `json:"TotalMessages"`
+	TotalSubscriptions    int               `json:"TotalSubscriptions"`
+	ChannelMin            int               `json:"ChannelMin"`
+	ChannelMax            int               `json:"ChannelMax"`
+	SubscribersPerChannel int               `json:"SubscribersPerChannel"`
+	MessagesPerChannel    int64             `json:"MessagesPerChannel"`
+	MessageRateTs         []float64         `json:"MessageRateTs"`
+	OSSDistributedSlots   bool              `json:"OSSDistributedSlots"`
+	Addresses             []string          `json:"Addresses"`
+	TLS                   any               `json:"TLS,omitempty"`
+	Workload              map[string]any    `json:"Workload,omitempty"`
+	ServerInfo            map[string]string `json:"ServerInfo,omitempty"`
+	Error                 string            `json:"Error,omitempty"`
 }
 
-func publisherRoutine(clientName string, channels []string, mode string, measureRTT bool, verbose bool, dataSize int, ctx context.Context, wg *sync.WaitGroup, client *redis.Client, useLimiter bool, rateLimiter *rate.Limiter) {
-	defer wg.Done()
+func publisherRoutine(clientName string, channels []string, mode string, measureRTT bool, verbose bool, dataSize int, ctx context.Context, client *redis.Client, useLimiter bool, rateLimiter *rate.Limiter) error {
 
 	if verbose {
 		log.Printf("Publisher %s started. Mode: %s | Channels: %d | Payload: %s",
@@ -91,15 +101,16 @@ func publisherRoutine(clientName string, channels []string, mode string, measure
 		select {
 		case <-ctx.Done():
 			log.Printf("Publisher %s exiting due to context cancellation.", clientName)
-			return
+			return nil
 
 		default:
 			var msg string
 
 			for _, ch := range channels {
 				if useLimiter {
-					r := rateLimiter.ReserveN(time.Now(), int(1))
-					time.Sleep(r.Delay())
+					if err := rateLimiter.Wait(ctx); err != nil {
+						return nil
+					}
 				}
 				if measureRTT {
 					now := time.Now().UnixMilli()
@@ -121,7 +132,10 @@ func publisherRoutine(clientName string, channels []string, mode string, measure
 					err = client.Publish(ctx, ch, msg).Err()
 				}
 				if err != nil {
-					log.Printf("Error publishing to channel %s: %v", ch, err)
+					if ctx.Err() != nil {
+						return nil
+					}
+					return fmt.Errorf("Redis publish %s: %w", ch, err)
 				}
 				atomic.AddUint64(&totalMessages, 1)
 			}
@@ -129,116 +143,102 @@ func publisherRoutine(clientName string, channels []string, mode string, measure
 	}
 }
 
-func subscriberRoutine(clientName, mode string, channels []string, verbose bool, connectionReconnectInterval int, measureRTT bool, rttLatencyChannel chan int64, ctx context.Context, wg *sync.WaitGroup, client *redis.Client) { // Tell the caller we've stopped
-	defer wg.Done()
-	var reconnectTicker *time.Ticker
-	if connectionReconnectInterval > 0 {
-		reconnectTicker = time.NewTicker(time.Duration(connectionReconnectInterval) * time.Millisecond)
-		defer reconnectTicker.Stop()
-	} else {
-		reconnectTicker = time.NewTicker(1 * time.Second)
-		reconnectTicker.Stop()
-	}
-
+func subscriberRoutine(clientName, mode string, channels []string, verbose bool, connectionReconnectInterval int, measureRTT bool, rttLatencyChannel chan int64, ctx context.Context, client *redis.Client) error {
 	var pubsub *redis.PubSub
-	nChannels := len(channels)
-
-	// Helper function to handle subscription based on mode
+	var nextReconnect time.Time
+	connected := false
+	defer func() {
+		if pubsub != nil {
+			_ = pubsub.Close()
+		}
+		if connected {
+			atomic.AddInt64(&totalSubscribedChannels, -int64(len(channels)))
+		}
+	}()
 	subscribe := func() {
 		if pubsub != nil {
-			if nChannels > 1 {
-				// Unsubscribe based on mode before re-subscribing
-				if mode == "ssubscribe" {
-					if err := pubsub.SUnsubscribe(ctx, channels[1:]...); err != nil {
-						fmt.Printf("Error during SUnsubscribe: %v\n", err)
-					}
-					pubsub.Close()
-					atomic.AddInt64(&totalSubscribedChannels, int64(-len(channels[1:])))
-					pubsub = client.SSubscribe(ctx, channels[1:]...)
-					atomic.AddInt64(&totalSubscribedChannels, int64(len(channels[1:])))
-				} else {
-					if err := pubsub.Unsubscribe(ctx, channels[1:]...); err != nil {
-						fmt.Printf("Error during Unsubscribe: %v\n", err)
-						pubsub.Close()
-						atomic.AddInt64(&totalSubscribedChannels, int64(-len(channels[1:])))
-						pubsub = client.Subscribe(ctx, channels[1:]...)
-						atomic.AddInt64(&totalSubscribedChannels, int64(len(channels[1:])))
-					}
-				}
-				atomic.AddUint64(&totalConnects, 1)
-			} else {
-				log.Println(fmt.Sprintf("Skipping (S)UNSUBSCRIBE given client %s had only one channel subscribed in this connection: %v.", clientName, channels))
-			}
-		} else {
-			switch mode {
-			case "ssubscribe":
-				pubsub = client.SSubscribe(ctx, channels...)
-			default:
-				pubsub = client.Subscribe(ctx, channels...)
-			}
-			atomic.AddInt64(&totalSubscribedChannels, int64(len(channels)))
-			atomic.AddUint64(&totalConnects, 1)
+			_ = pubsub.Close()
 		}
-
+		if connected {
+			atomic.AddInt64(&totalSubscribedChannels, -int64(len(channels)))
+			connected = false
+		}
+		if mode == "ssubscribe" {
+			pubsub = client.SSubscribe(ctx, channels...)
+		} else {
+			pubsub = client.Subscribe(ctx, channels...)
+		}
+		if connectionReconnectInterval > 0 {
+			nextReconnect = time.Now().Add(time.Duration(connectionReconnectInterval) * time.Millisecond)
+		}
 	}
-
 	subscribe()
-
-	for {
-		select {
-		case <-ctx.Done():
-			// Context cancelled, exit routine
-			if pubsub != nil {
-				if mode == "ssubscribe" {
-					_ = pubsub.SUnsubscribe(ctx, channels...)
-				} else {
-					_ = pubsub.Unsubscribe(ctx, channels...)
-				}
-				pubsub.Close()
+	for ctx.Err() == nil {
+		if !nextReconnect.IsZero() && !time.Now().Before(nextReconnect) {
+			subscribe()
+		}
+		// ReceiveMessage ignores context cancellation while blocked in go-redis v9.0.5.
+		// A bounded read lets idle subscribers stop and reconnect on schedule.
+		readTimeout := 250 * time.Millisecond
+		if !nextReconnect.IsZero() && time.Until(nextReconnect) < readTimeout {
+			readTimeout = max(time.Nanosecond, time.Until(nextReconnect))
+		}
+		value, err := pubsub.ReceiveTimeout(ctx, readTimeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
 			}
-			return
-		case <-reconnectTicker.C:
-			// Reconnect interval triggered, unsubscribe and resubscribe
-			if reconnectTicker != nil {
-				subscribe()
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				continue
 			}
-		default:
-			// Handle messages
-			msg, err := pubsub.ReceiveMessage(ctx)
-			if err != nil {
-				// Handle Redis connection errors, e.g., reconnect immediately
-				if err == redis.Nil || err == context.DeadlineExceeded || err == context.Canceled {
-					continue
-				}
-				panic(err)
+			// go-redis already attempts to reopen/resubscribe after a read failure.
+			var opErr *net.OpError
+			if errors.Is(err, io.EOF) || (errors.As(err, &opErr) && opErr.Op == "read") {
+				continue
 			}
+			return fmt.Errorf("Redis subscriber %s: %w", clientName, err)
+		}
+		switch msg := value.(type) {
+		case *redis.Subscription:
+			if !connected {
+				connected = true
+				atomic.AddInt64(&totalSubscribedChannels, int64(len(channels)))
+				atomic.AddUint64(&totalConnects, 1)
+			}
+		case *redis.Message:
 			if verbose {
-				log.Println(fmt.Sprintf("received message in channel %s. Message: %s", msg.Channel, msg.Payload))
+				log.Printf("received message in channel %s. Message: %s", msg.Channel, msg.Payload)
 			}
 			if measureRTT {
-				now := time.Now().UnixMicro()
-				// Extract timestamp from payload (format: "<timestamp> <padding>" or just "<timestamp>")
-				// Timestamp is always 13 bytes (UnixMilli)
 				timestampStr := msg.Payload
-				if len(msg.Payload) > timestampSize {
-					timestampStr = msg.Payload[:timestampSize]
+				if len(timestampStr) > timestampSize {
+					timestampStr = timestampStr[:timestampSize]
 				}
 				if ts, err := strconv.ParseInt(timestampStr, 10, 64); err == nil {
-					rtt := now - ts
-					rttLatencyChannel <- rtt
-					if verbose {
-						log.Printf("RTT measured: %d ms\n", rtt/1000)
+					rtt := time.Now().UnixMicro() - ts*1000
+					select {
+					case rttLatencyChannel <- rtt:
+					case <-ctx.Done():
+						return nil
 					}
 				} else {
-					log.Printf("Invalid timestamp in message: %s, err: %v\n", timestampStr, err)
+					log.Printf("Invalid timestamp in message: %s, err: %v", timestampStr, err)
 				}
 			}
 			atomic.AddUint64(&totalMessages, 1)
 		}
 	}
+	return nil
 }
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() (runErr error) {
 	host := flag.String("host", "127.0.0.1", "redis host.")
 	port := flag.String("port", "6379", "redis port.")
 	cpuprofile := flag.String("cpuprofile", "", "write cpu profile to file")
@@ -255,8 +255,8 @@ func main() {
 	clients := flag.Int("clients", 50, "Number of parallel connections.")
 	min_channels_per_subscriber := flag.Int("min-number-channels-per-subscriber", 1, "min number of channels to subscribe to, per connection.")
 	max_channels_per_subscriber := flag.Int("max-number-channels-per-subscriber", 1, "max number of channels to subscribe to, per connection.")
-	min_reconnect_interval := flag.Int("min-reconnect-interval", 0, "min reconnect interval in milliseconds. if 0 disable (s)unsubscribe/(s)ubscribe.")
-	max_reconnect_interval := flag.Int("max-reconnect-interval", 0, "max reconnect interval in milliseconds. if 0 disable (s)unsubscribe/(s)ubscribe.")
+	min_reconnect_interval := flag.Int("min-reconnect-interval", 0, "min subscriber socket reconnect interval in milliseconds; 0 disables scheduled reconnects.")
+	max_reconnect_interval := flag.Int("max-reconnect-interval", 0, "max subscriber socket reconnect interval in milliseconds; 0 disables scheduled reconnects.")
 	messages_per_channel_subscriber := flag.Int64("messages", 0, "Number of total messages per subscriber per channel. Mutually exclusive with --test-time.")
 	json_out_file := flag.String("json-out-file", "", "Name of json output file, if not set, will not print to json.")
 	client_update_tick := flag.Int("client-update-tick", 1, "client update tick in seconds.")
@@ -277,6 +277,10 @@ func main() {
 	tlsCert := flag.String(redisTLSCert, "", "Client cert file for mutual TLS, used in conjunction with --tls and --tls_key.")
 	tlsKey := flag.String(redisTLSKey, "", "Client key file for mutual TLS, used in conjunction with --tls and --tls_cert.")
 	tlsInsecureSkipVerify := flag.Bool(redisTLSInsecureSkipVerify, false, "Skip TLS certificate verification (insecure), used in conjunction with --tls.")
+	tlsGroups := flag.String("tls-groups", "", "Comma-separated TLS named groups: X25519, X25519MLKEM768; requires --tls.")
+	tlsVersion := flag.String("tls-version", "", "Exact TLS version: TLSv1.3 or TLSv1.2; groups/suite require TLSv1.3. Empty preserves ordinary TLS defaults.")
+	tlsSuite := flag.String("tls-ciphersuites", "", "Expected negotiated TLS 1.3 suite; checked after handshake (Go cannot configure TLS 1.3 suites).")
+	tlsPercentiles := flag.String("tls-percentiles", "", "Comma-separated handshake latency percentiles; sample-aware reporting, requires --tls.")
 	flag.Parse()
 
 	git_sha := toolGitSHA1()
@@ -286,15 +290,15 @@ func main() {
 	}
 	if *version {
 		fmt.Fprintf(os.Stdout, "pubsub-sub-bench (git_sha1:%s%s)\n", git_sha, git_dirty_str)
-		os.Exit(0)
+		return nil
 	}
 
 	if *test_time != 0 && *messages_per_channel_subscriber != 0 {
-		log.Fatal(fmt.Errorf("--messages and --test-time are mutially exclusive ( please specify one or the other )"))
+		return fmt.Errorf("--messages and --test-time are mutually exclusive (please specify one or the other)")
 	}
 	log.Println(fmt.Sprintf("pubsub-sub-bench (git_sha1:%s%s)", git_sha, git_dirty_str))
 	log.Println(fmt.Sprintf("using random seed:%d", *randSeed))
-	rand.Seed(*randSeed)
+	rng := rand.New(rand.NewSource(*randSeed))
 	if *measureRTT {
 		log.Println("RTT measurement enabled.")
 	} else {
@@ -303,7 +307,8 @@ func main() {
 	if *verbose {
 		log.Println("verbose mode enabled.")
 	}
-	ctx := context.Background()
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
 	nodeCount := 0
 	var nodesAddresses []string
 	var nodeClients []*redis.Client
@@ -313,16 +318,104 @@ func main() {
 
 	tlsConfig, err := buildTLSConfig(*tlsEnabled, *tlsCA, *tlsCert, *tlsKey, *tlsInsecureSkipVerify)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	if *tlsEnabled {
 		log.Println("TLS enabled.")
-	} else if *tlsCA != "" || *tlsCert != "" || *tlsKey != "" || *tlsInsecureSkipVerify {
-		log.Fatal("-tls_ca/-tls_cert/-tls_key/-tls_insecure_skip_verify were set but -tls was not; refusing to silently fall back to a plaintext connection (this would also send -a's password unencrypted). Pass -tls to actually enable TLS.")
+	} else if *tlsCA != "" || *tlsCert != "" || *tlsKey != "" || *tlsInsecureSkipVerify || *tlsGroups != "" || *tlsVersion != "" || *tlsSuite != "" || *tlsPercentiles != "" {
+		return fmt.Errorf("TLS options were set but -tls was not; refusing to silently fall back to a plaintext connection. Pass -tls to actually enable TLS")
 	}
 
+	if *tlsInsecureSkipVerify && (*tlsGroups != "" || *tlsSuite != "") {
+		return fmt.Errorf("named-group/suite benchmarks require verified TLS; remove --tls_insecure_skip_verify")
+	}
+	var recorder *tlsbench.Recorder
+	if tlsConfig != nil {
+		recorder, err = (tlsbench.Options{Groups: *tlsGroups, Version: *tlsVersion, ExpectedSuite: *tlsSuite, Percentiles: *tlsPercentiles}).Configure(tlsConfig)
+		if err != nil {
+			return err
+		}
+	}
+	result := testResult{StartTime: time.Now().Unix(), Mode: *mode, ChannelMin: *channel_minimum, ChannelMax: *channel_maximum, OSSDistributedSlots: *distributeSubscribers}
+	if recorder != nil {
+		result.Workload = map[string]any{
+			"clients": *clients, "requested_pool_size": *poolSizePtr,
+			"payload_bytes": *dataSize, "rps": *rps, "rps_burst": *rpsburst,
+			"min_channels": *min_channels_per_subscriber, "max_channels": *max_channels_per_subscriber,
+			"min_reconnect_ms": *min_reconnect_interval, "max_reconnect_ms": *max_reconnect_interval,
+			"seed": *randSeed, "resp": *resp, "measure_rtt": *measureRTT,
+			"toolchain": runtime.Version(), "architecture": runtime.GOARCH, "os": runtime.GOOS,
+			"client": "go-redis/" + redis.Version(), "git_sha": git_sha, "git_dirty": toolGitDirty(),
+			"subscriber_prefix": *subscribe_prefix, "test_time_seconds": *test_time,
+			"redis_timeout": timeout.String(), "certificate_verification": !*tlsInsecureSkipVerify,
+			"session_policy": "no client session cache",
+		}
+		result.ServerInfo = make(map[string]string)
+	}
+	defer func() {
+		if runErr != nil {
+			result.Error = runErr.Error()
+			var redisErr redis.Error
+			if errors.As(runErr, &redisErr) {
+				result.RedisError = true
+			}
+		}
+		if recorder != nil {
+			recorder.Print(os.Stdout)
+			fmt.Fprintf(os.Stdout, "Terminal Redis response error: %t\n", result.RedisError)
+			result.TLS = recorder.Snapshot()
+		}
+		if *json_out_file != "" {
+			data, err := json.MarshalIndent(result, "", " ")
+			if err == nil {
+				err = ioutil.WriteFile(*json_out_file, data, 0644)
+			}
+			if err != nil {
+				runErr = errors.Join(runErr, err)
+			}
+		}
+	}()
+	wg := sync.WaitGroup{}
+	workerErrors := make(chan error, 1)
+	reportWorkerError := func(err error) {
+		if err != nil {
+			select {
+			case workerErrors <- err:
+			default:
+			}
+			cancel()
+		}
+	}
+	defer func() {
+		cancel()
+		wg.Wait()
+		select {
+		case err := <-workerErrors:
+			runErr = errors.Join(runErr, err)
+		default:
+		}
+		if clusterClient != nil {
+			_ = clusterClient.Close()
+		}
+		if standaloneClient != nil {
+			_ = standaloneClient.Close()
+		}
+	}()
+	if *client_update_tick <= 0 || *clients <= 0 || *channel_maximum < *channel_minimum || *min_channels_per_subscriber <= 0 || *max_channels_per_subscriber < *min_channels_per_subscriber || *min_reconnect_interval < 0 || *max_reconnect_interval < *min_reconnect_interval || *rps < 0 || *rpsburst < 0 || *dataSize < 0 {
+		return fmt.Errorf("invalid workload bounds, clients, rate, size, or update interval")
+	}
+	if *subscribers_placement != "dense" {
+		return fmt.Errorf("only dense subscriber placement is implemented")
+	}
+	switch *mode {
+	case "publish", "spublish", "subscribe", "ssubscribe":
+	default:
+		return fmt.Errorf("invalid mode %q", *mode)
+	}
+	dialer := measuredTLSDialer(tlsConfig, recorder, *timeout)
+
 	standaloneOptions := redis.Options{Protocol: *resp,
-		Addr:         fmt.Sprintf("%s:%s", *host, *port),
+		Addr:         net.JoinHostPort(*host, *port),
 		Username:     *username,
 		Password:     *password,
 		DialTimeout:  *timeout,
@@ -330,9 +423,10 @@ func main() {
 		WriteTimeout: *timeout,
 		PoolSize:     poolSize,
 		TLSConfig:    tlsConfig,
+		Dialer:       dialer,
 	}
 	clusterOptions := redis.ClusterOptions{Protocol: *resp,
-		Addrs:        []string{fmt.Sprintf("%s:%s", *host, *port)},
+		Addrs:        []string{net.JoinHostPort(*host, *port)},
 		Username:     *username,
 		Password:     *password,
 		DialTimeout:  *timeout,
@@ -340,6 +434,7 @@ func main() {
 		WriteTimeout: *timeout,
 		PoolSize:     poolSize,
 		TLSConfig:    tlsConfig,
+		Dialer:       dialer,
 	}
 
 	if *distributeSubscribers {
@@ -350,16 +445,19 @@ func main() {
 		clusterClient.ReloadState(ctx)
 		err := clusterClient.Ping(ctx).Err()
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
-		nodeCount, nodeClients, nodesAddresses = updateSecondarySlicesCluster(clusterClient, ctx)
+		nodeCount, nodeClients, nodesAddresses, err = updateSecondarySlicesCluster(clusterClient, ctx)
+		if err != nil {
+			return err
+		}
 	} else {
 		nodeCount = 1
-		nodesAddresses = append(nodesAddresses, fmt.Sprintf("%s:%s", *host, *port))
+		nodesAddresses = append(nodesAddresses, net.JoinHostPort(*host, *port))
 		standaloneClient = redis.NewClient(&standaloneOptions)
 		err := standaloneClient.Ping(ctx).Err()
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		nodeClients = append(nodeClients, standaloneClient)
 	}
@@ -386,15 +484,19 @@ func main() {
 		clusterOptions.PoolSize = poolSize
 		if *distributeSubscribers {
 			log.Println("Reloading cluster state given we've changed pool size.")
+			_ = clusterClient.Close()
 			clusterClient = redis.NewClusterClient(&clusterOptions)
 			// ReloadState reloads cluster state. It calls ClusterSlots func
 			// to get cluster slots information.
 			clusterClient.ReloadState(ctx)
 			err := clusterClient.Ping(ctx).Err()
 			if err != nil {
-				log.Fatal(err)
+				return err
 			}
-			nodeCount, nodeClients, nodesAddresses = updateSecondarySlicesCluster(clusterClient, ctx)
+			nodeCount, nodeClients, nodesAddresses, err = updateSecondarySlicesCluster(clusterClient, ctx)
+			if err != nil {
+				return err
+			}
 		}
 
 	}
@@ -405,32 +507,29 @@ func main() {
 		log.Println(fmt.Sprintf("\tnode #%d: Address: %s", i, nodeAddress))
 		log.Println(fmt.Sprintf("\t\tClient struct: %v", nodeClients[i]))
 	}
-	// trap Ctrl+C and call cancel on the context
-	// We Use this instead of the previous stopChannel + chan radix.PubSubMessage
-	ctx, cancel := context.WithCancel(ctx)
-	cS := make(chan os.Signal, 1)
-	signal.Notify(cS, os.Interrupt)
-	defer func() {
-		signal.Stop(cS)
-		cancel()
-	}()
-	go func() {
-		select {
-		case <-cS:
-			cancel()
-		case <-ctx.Done():
+	if recorder != nil {
+		effectivePools := make(map[string]int)
+		for _, client := range nodeClients {
+			effectivePools[client.Options().Addr] = client.Options().PoolSize
+			info, err := client.Info(ctx, "server").Result()
+			if err != nil {
+				info = "unavailable: " + err.Error()
+			}
+			result.ServerInfo[client.Options().Addr] = info
 		}
-	}()
-
-	// a WaitGroup for the goroutines to tell us they've stopped
-	wg := sync.WaitGroup{}
+		result.Workload["effective_pool_size_by_node"] = effectivePools
+	}
 
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
-		pprof.StartCPUProfile(f)
+		defer f.Close()
+		if err := pprof.StartCPUProfile(f); err != nil {
+			return err
+		}
+		defer pprof.StopCPUProfile()
 	}
 	rttLatencyChannel := make(chan int64, 100000) // Channel for RTT measurements. buffer of 100K messages to process
 	totalCreatedClients := 0
@@ -457,10 +556,10 @@ func main() {
 			if *max_channels_per_subscriber == *min_channels_per_subscriber {
 				n_channels_this_pub = *max_channels_per_subscriber
 			} else {
-				n_channels_this_pub = rand.Intn(*max_channels_per_subscriber-*min_channels_per_subscriber) + *min_channels_per_subscriber
+				n_channels_this_pub = rng.Intn(*max_channels_per_subscriber-*min_channels_per_subscriber) + *min_channels_per_subscriber
 			}
 			for i := 0; i < n_channels_this_pub; i++ {
-				new_channel_id := rand.Intn(*channel_maximum-*channel_minimum+1) + *channel_minimum
+				new_channel_id := rng.Intn(*channel_maximum-*channel_minimum+1) + *channel_minimum
 				new_channel := fmt.Sprintf("%s%d", *subscribe_prefix, new_channel_id)
 				channels = append(channels, new_channel)
 			}
@@ -469,19 +568,18 @@ func main() {
 			var client *redis.Client
 			var err error
 
-			ctx = context.Background()
 			if strings.Compare(*mode, "spublish") == 0 && *distributeSubscribers {
 				firstChannel := channels[0]
 				client, err = clusterClient.MasterForKey(ctx, firstChannel)
 				if err != nil {
-					log.Fatal(err)
+					return err
 				}
 			} else {
 				nodePos := client_id % nodeCount
 				client = nodeClients[nodePos]
 				err = client.Ping(ctx).Err()
 				if err != nil {
-					log.Fatal(err)
+					return err
 				}
 			}
 
@@ -490,7 +588,10 @@ func main() {
 			}
 
 			wg.Add(1)
-			go publisherRoutine(publisherName, channels, *mode, *measureRTT, *verbose, *dataSize, ctx, &wg, client, useRateLimiter, rateLimiter)
+			go func() {
+				defer wg.Done()
+				reportWorkerError(publisherRoutine(publisherName, channels, *mode, *measureRTT, *verbose, *dataSize, ctx, client, useRateLimiter, rateLimiter))
+			}()
 			atomic.AddInt64(&totalPublishers, 1)
 			atomic.AddUint64(&totalConnects, 1)
 		}
@@ -504,10 +605,10 @@ func main() {
 				if *max_channels_per_subscriber == *min_channels_per_subscriber {
 					n_channels_this_conn = *max_channels_per_subscriber
 				} else {
-					n_channels_this_conn = rand.Intn(*max_channels_per_subscriber-*min_channels_per_subscriber) + *min_channels_per_subscriber
+					n_channels_this_conn = rng.Intn(*max_channels_per_subscriber-*min_channels_per_subscriber) + *min_channels_per_subscriber
 				}
 				for channel_this_conn := 1; channel_this_conn <= n_channels_this_conn; channel_this_conn++ {
-					new_channel_id := rand.Intn(*channel_maximum-*channel_minimum+1) + *channel_minimum
+					new_channel_id := rng.Intn(*channel_maximum-*channel_minimum+1) + *channel_minimum
 					new_channel := fmt.Sprintf("%s%d", *subscribe_prefix, new_channel_id)
 					channels = append(channels, new_channel)
 				}
@@ -515,13 +616,12 @@ func main() {
 				subscriberName := fmt.Sprintf("subscriber#%d", client_id)
 				var client *redis.Client
 				var err error = nil
-				ctx = context.Background()
 
 				if strings.Compare(*mode, "ssubscribe") == 0 && *distributeSubscribers == true {
 					firstChannel := channels[0]
 					client, err = clusterClient.MasterForKey(ctx, firstChannel)
 					if err != nil {
-						log.Fatal(err)
+						return err
 					}
 				} else {
 					nodes_pos := client_id % nodeCount
@@ -532,7 +632,7 @@ func main() {
 					}
 					err = client.Ping(ctx).Err()
 					if err != nil {
-						log.Fatal(err)
+						return err
 					}
 				}
 
@@ -540,7 +640,7 @@ func main() {
 				if *max_reconnect_interval == *min_reconnect_interval {
 					connectionReconnectInterval = *max_reconnect_interval
 				} else {
-					connectionReconnectInterval = rand.Intn(*max_reconnect_interval-*min_reconnect_interval) + *min_reconnect_interval
+					connectionReconnectInterval = rng.Intn(*max_reconnect_interval-*min_reconnect_interval) + *min_reconnect_interval
 				}
 
 				if connectionReconnectInterval > 0 {
@@ -553,25 +653,29 @@ func main() {
 					log.Printf("Created %d clients so far.", totalCreatedClients)
 				}
 				wg.Add(1)
-				go subscriberRoutine(subscriberName, *mode, channels, *printMessages, connectionReconnectInterval, *measureRTT, rttLatencyChannel, ctx, &wg, client)
+				go func() {
+					defer wg.Done()
+					reportWorkerError(subscriberRoutine(subscriberName, *mode, channels, *printMessages, connectionReconnectInterval, *measureRTT, rttLatencyChannel, ctx, client))
+				}()
 			}
 		}
 	} else {
-		log.Fatalf("Invalid mode '%s'. Must be one of: subscribe, ssubscribe, publish, spublish", *mode)
+		return fmt.Errorf("invalid mode %q", *mode)
 	}
 
-	// listen for C-c
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
 	w := new(tabwriter.Writer)
-
 	tick := time.NewTicker(time.Duration(*client_update_tick) * time.Second)
-	closed, start_time, duration, totalMessages, messageRateTs, rttValues := updateCLI(tick, c, total_messages, w, *test_time, *measureRTT, *mode, rttLatencyChannel, *verbose)
-	messageRate := float64(totalMessages) / float64(duration.Seconds())
-
-	if *cpuprofile != "" {
-		pprof.StopCPUProfile()
+	defer tick.Stop()
+	_, start_time, duration, messageCount, messageRateTs, rttValues := updateCLI(tick, ctx.Done(), total_messages, w, *test_time, *measureRTT, *mode, rttLatencyChannel, *verbose)
+	cancel()
+	wg.Wait()
+	select {
+	case runErr = <-workerErrors:
+	default:
 	}
+
+	messageRate := float64(messageCount) / float64(duration.Seconds())
+
 	fmt.Fprintf(w, "#################################################\n")
 	fmt.Fprintf(w, "Mode: %s\n", *mode)
 	fmt.Fprintf(w, "Total Duration: %f Seconds\n", duration.Seconds())
@@ -597,52 +701,30 @@ func main() {
 	fmt.Fprint(w, "\r\n")
 	w.Flush()
 
-	if strings.Compare(*json_out_file, "") != 0 {
-
-		res := testResult{
-			StartTime:             start_time.Unix(),
-			Duration:              duration.Seconds(),
-			Mode:                  *mode,
-			MessageRate:           messageRate,
-			TotalMessages:         totalMessages,
-			TotalSubscriptions:    total_subscriptions,
-			ChannelMin:            *channel_minimum,
-			ChannelMax:            *channel_maximum,
-			SubscribersPerChannel: *subscribers_per_channel,
-			MessagesPerChannel:    *messages_per_channel_subscriber,
-			MessageRateTs:         messageRateTs,
-			OSSDistributedSlots:   *distributeSubscribers,
-			Addresses:             nodesAddresses,
-		}
-		file, err := json.MarshalIndent(res, "", " ")
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		err = ioutil.WriteFile(*json_out_file, file, 0644)
-		if err != nil {
-			log.Fatal(err)
-		}
-	}
-
-	if closed {
-		return
-	}
-
-	// tell the goroutine to stop
-	close(c)
-	// and wait for them both to reply back
-	wg.Wait()
+	result.StartTime = start_time.Unix()
+	result.Duration = duration.Seconds()
+	result.Mode = *mode
+	result.MessageRate = messageRate
+	result.TotalMessages = messageCount
+	result.TotalSubscriptions = total_subscriptions
+	result.ChannelMin = *channel_minimum
+	result.ChannelMax = *channel_maximum
+	result.SubscribersPerChannel = *subscribers_per_channel
+	result.MessagesPerChannel = *messages_per_channel_subscriber
+	result.MessageRateTs = messageRateTs
+	result.OSSDistributedSlots = *distributeSubscribers
+	result.Addresses = nodesAddresses
+	return runErr
 }
 
-func updateSecondarySlicesCluster(clusterClient *redis.ClusterClient, ctx context.Context) (int, []*redis.Client, []string) {
+func updateSecondarySlicesCluster(clusterClient *redis.ClusterClient, ctx context.Context) (int, []*redis.Client, []string, error) {
 	var nodeCount = 0
 	var nodesAddresses []string
 	var nodeClients []*redis.Client
 	log.Println("Getting cluster slots info.")
 	slots, err := clusterClient.ClusterSlots(ctx).Result()
 	if err != nil {
-		log.Fatal(err)
+		return 0, nil, nil, err
 	}
 
 	log.Println(fmt.Sprintf("Detailing cluster slots info. Total slot groups: %d", len(slots)))
@@ -653,21 +735,24 @@ func updateSecondarySlicesCluster(clusterClient *redis.ClusterClient, ctx contex
 	fn := func(ctx context.Context, client *redis.Client) (err error) {
 		clusterSlicesMu.Lock()
 		nodeClients = append(nodeClients, client)
-		addr := client.Conn().String()
-		addrS := strings.Split(addr, ":")
-		finalAddr := fmt.Sprintf("%s:%s", addrS[0][len(" Redis<")-1:], addrS[1][:len(addrS[1])-3])
+		finalAddr := client.Options().Addr
 		log.Println(fmt.Sprintf("Cluster node pos #%d. Address: %s.", len(nodeClients), finalAddr))
 		nodesAddresses = append(nodesAddresses, finalAddr)
 		clusterSlicesMu.Unlock()
 		return
 	}
-	clusterClient.ForEachMaster(ctx, fn)
+	if err := clusterClient.ForEachMaster(ctx, fn); err != nil {
+		return 0, nil, nil, err
+	}
 	nodeCount = len(nodesAddresses)
-	return nodeCount, nodeClients, nodesAddresses
+	if nodeCount == 0 {
+		return 0, nil, nil, fmt.Errorf("cluster has no masters")
+	}
+	return nodeCount, nodeClients, nodesAddresses, nil
 }
 func updateCLI(
 	tick *time.Ticker,
-	c chan os.Signal,
+	c <-chan struct{},
 	message_limit int64,
 	w *tabwriter.Writer,
 	test_time int,
@@ -689,7 +774,7 @@ func updateCLI(
 
 	// Header
 	if measureRTT {
-		fmt.Fprint(w, "Test Time\tTotal Messages\t Message Rate \tConnect Rate \t")
+		fmt.Fprint(w, "Test Time\tTotal Messages\t Message Rate \tLogical Connect Rate \t")
 
 		if strings.Contains(mode, "subscribe") {
 			fmt.Fprint(w, "Active subscriptions\t")
@@ -698,7 +783,7 @@ func updateCLI(
 		}
 		fmt.Fprint(w, "Avg RTT (ms)\t\n")
 	} else {
-		fmt.Fprint(w, "Test Time\tTotal Messages\t Message Rate \tConnect Rate \t")
+		fmt.Fprint(w, "Test Time\tTotal Messages\t Message Rate \tLogical Connect Rate \t")
 		if strings.Contains(mode, "subscribe") {
 			fmt.Fprint(w, "Active subscriptions\t\n")
 		} else {
@@ -715,43 +800,45 @@ func updateCLI(
 			tickRttValues = append(tickRttValues, rtt)
 
 		case <-tick.C:
+			messageCount := atomic.LoadUint64(&totalMessages)
+			connectCount := atomic.LoadUint64(&totalConnects)
 			now := time.Now()
 			took := now.Sub(prevTime)
-			messageRate := float64(totalMessages-prevMessageCount) / float64(took.Seconds())
-			connectRate := float64(totalConnects-prevConnectCount) / float64(took.Seconds())
+			messageRate := float64(messageCount-prevMessageCount) / float64(took.Seconds())
+			connectRate := float64(connectCount-prevConnectCount) / float64(took.Seconds())
 
 			// Reset start time when first message arrives (for display purposes)
-			if prevMessageCount == 0 && totalMessages != 0 {
-				fmt.Printf("[DEBUG] Resetting timer given total messages are now > %d\n", totalMessages)
+			if prevMessageCount == 0 && messageCount != 0 {
+				fmt.Printf("[DEBUG] Resetting timer given total messages are now > %d\n", messageCount)
 				start = time.Now()
 			}
-			if totalMessages != 0 {
+			if messageCount != 0 {
 				messageRateTs = append(messageRateTs, messageRate)
 			}
-			prevMessageCount = totalMessages
-			prevConnectCount = totalConnects
+			prevMessageCount = messageCount
+			prevConnectCount = connectCount
 			prevTime = now
 			// Check test-time condition BEFORE potentially resetting start time
-			if test_time > 0 && totalMessages != 0 {
+			if test_time > 0 && messageCount != 0 {
 				elapsed := time.Since(start)
 				testDuration := time.Duration(test_time * int(time.Second))
 				if verbose {
-					fmt.Printf("[DEBUG] test_time=%d, elapsed=%.2fs, testDuration=%.2fs, totalMessages=%d\n",
-						test_time, elapsed.Seconds(), testDuration.Seconds(), totalMessages)
+					fmt.Printf("[DEBUG] test_time=%d, elapsed=%.2fs, testDuration=%.2fs, messageCount=%d\n",
+						test_time, elapsed.Seconds(), testDuration.Seconds(), messageCount)
 				}
 				if elapsed >= testDuration {
 					if verbose {
 						fmt.Printf("[DEBUG] Test time reached! Stopping after %.2f seconds\n", elapsed.Seconds())
 					}
-					return true, start, time.Since(start), totalMessages, messageRateTs, rttValues
+					return true, start, time.Since(start), messageCount, messageRateTs, rttValues
 				}
 			}
 
 			// Metrics line
-			fmt.Fprintf(w, "%.0f\t%d\t%.2f\t%.2f\t", time.Since(start).Seconds(), totalMessages, messageRate, connectRate)
+			fmt.Fprintf(w, "%.0f\t%d\t%.2f\t%.2f\t", time.Since(start).Seconds(), messageCount, messageRate, connectRate)
 
 			if strings.Contains(mode, "subscribe") {
-				fmt.Fprintf(w, "%d\t", totalSubscribedChannels)
+				fmt.Fprintf(w, "%d\t", atomic.LoadInt64(&totalSubscribedChannels))
 			} else {
 				fmt.Fprintf(w, "%d\t", atomic.LoadInt64(&totalPublishers))
 			}
@@ -774,13 +861,13 @@ func updateCLI(
 			fmt.Fprint(w, "\r\n")
 			w.Flush()
 
-			if message_limit > 0 && totalMessages >= uint64(message_limit) {
-				return true, start, time.Since(start), totalMessages, messageRateTs, rttValues
+			if message_limit > 0 && messageCount >= uint64(message_limit) {
+				return true, start, time.Since(start), messageCount, messageRateTs, rttValues
 			}
 
 		case <-c:
-			fmt.Println("received Ctrl-c - shutting down")
-			return true, start, time.Since(start), totalMessages, messageRateTs, rttValues
+			fmt.Println("shutting down")
+			return true, start, time.Since(start), atomic.LoadUint64(&totalMessages), messageRateTs, rttValues
 		}
 	}
 }

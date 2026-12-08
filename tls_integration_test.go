@@ -25,6 +25,10 @@ import (
 // against a real, externally-managed Redis instance.
 func tlsIntegrationEnv(t *testing.T) (host, port, caFile, certFile, keyFile string) {
 	t.Helper()
+	if os.Getenv("REDIS_SERVER") != "" {
+		fixture := startRedisFixture(t, true, false)
+		return "127.0.0.1", fixture.port, fixture.ca, fixture.cert, fixture.key
+	}
 	host = envOrDefault("PUBSUB_BENCH_TLS_HOST", "127.0.0.1")
 	port = envOrDefault("PUBSUB_BENCH_TLS_PORT", "16390")
 
@@ -169,7 +173,7 @@ func pingWithConfig(t *testing.T, host, port string, tlsConfig *tls.Config) erro
 // least one subscriber, deterministically replacing a fixed sleep: PUBLISH is
 // fire-and-forget in Redis, so publishing before SUBSCRIBE completes silently
 // drops the message rather than queuing it.
-func waitForSubscriberReady(t *testing.T, host, port string, tlsConfig *tls.Config, channel string, timeout time.Duration) {
+func waitForSubscriberReady(t *testing.T, host, port string, tlsConfig *tls.Config, channel string, timeout time.Duration, sharded bool) {
 	t.Helper()
 	client := redis.NewClient(&redis.Options{
 		Addr:      net.JoinHostPort(host, port),
@@ -181,6 +185,9 @@ func waitForSubscriberReady(t *testing.T, host, port string, tlsConfig *tls.Conf
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		counts, err := client.PubSubNumSub(ctx, channel).Result()
+		if sharded {
+			counts, err = client.PubSubShardNumSub(ctx, channel).Result()
+		}
 		cancel()
 		if err == nil && counts[channel] > 0 {
 			return
@@ -227,21 +234,30 @@ func TestTLSFlagsWithoutTLSFailClosed(t *testing.T) {
 func TestTLSBinaryEndToEnd(t *testing.T) {
 	host, port, caFile, certFile, keyFile := tlsIntegrationEnv(t)
 	binPath := buildBinaryForTest(t)
+	runTLSBinaryEndToEnd(t, host, port, caFile, certFile, keyFile, binPath, nil, false)
+}
+
+func runTLSBinaryEndToEnd(t *testing.T, host, port, caFile, certFile, keyFile, binPath string, extra []string, sharded bool) testResult {
+	t.Helper()
+	subMode, pubMode := "subscribe", "publish"
+	if sharded {
+		subMode, pubMode = "ssubscribe", "spublish"
+	}
 
 	const channelPrefix = "tls-e2e-"
 	jsonOut := filepath.Join(t.TempDir(), "sub-results.json")
 
-	tlsArgs := []string{"-tls", "-tls_ca", caFile, "-tls_cert", certFile, "-tls_key", keyFile}
+	tlsArgs := append([]string{"-tls", "-tls_ca", caFile, "-tls_cert", certFile, "-tls_key", keyFile}, extra...)
 
 	subCtx, subCancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer subCancel()
 	subArgs := append(append([]string{}, tlsArgs...),
 		"-host", host, "-port", port,
-		"-mode", "subscribe",
+		"-mode", subMode,
 		"-channel-minimum", "1", "-channel-maximum", "1",
 		"-subscriber-prefix", channelPrefix,
 		"-clients", "1",
-		"-test-time", "3",
+		"-test-time", "1",
 		"-json-out-file", jsonOut,
 	)
 	subCmd := exec.CommandContext(subCtx, binPath, subArgs...)
@@ -273,19 +289,19 @@ func TestTLSBinaryEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildTLSConfig: %v", err)
 	}
-	waitForSubscriberReady(t, host, port, subscriberTLSConfig, channelPrefix+"1", 10*time.Second)
+	waitForSubscriberReady(t, host, port, subscriberTLSConfig, channelPrefix+"1", 10*time.Second, sharded)
 
 	pubCtx, pubCancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer pubCancel()
 	pubArgs := append(append([]string{}, tlsArgs...),
 		"-host", host, "-port", port,
-		"-mode", "publish",
+		"-mode", pubMode,
 		"-channel-minimum", "1", "-channel-maximum", "1",
 		"-min-number-channels-per-subscriber", "1", "-max-number-channels-per-subscriber", "1",
 		"-subscriber-prefix", channelPrefix,
 		"-clients", "1",
 		"-rps", "20",
-		"-test-time", "5",
+		"-test-time", "2",
 	)
 	pubCmd := exec.CommandContext(pubCtx, binPath, pubArgs...)
 	pubOut, err := pubCmd.CombinedOutput()
@@ -309,12 +325,13 @@ func TestTLSBinaryEndToEnd(t *testing.T) {
 	if result.TotalMessages == 0 {
 		t.Fatalf("expected subscriber to receive at least one message over TLS, got 0.\nsubscriber output:\n%s", subOut.String())
 	}
+	return result
 }
 
 func buildBinaryForTest(t *testing.T) string {
 	t.Helper()
 	binPath := filepath.Join(t.TempDir(), "pubsub-sub-bench-tls-test")
-	out, err := exec.Command("go", "build", "-o", binPath, ".").CombinedOutput()
+	out, err := exec.Command("go", "build", "-race", "-o", binPath, ".").CombinedOutput()
 	if err != nil {
 		t.Fatalf("failed to build binary for integration test: %v\n%s", err, out)
 	}

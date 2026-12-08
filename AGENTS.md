@@ -8,7 +8,7 @@ Instructions for AI coding agents (Claude Code, Copilot, Cursor, etc.) working i
 
 ## Local setup
 
-This is a Go project. You need Go 1.23 or later (Go 1.24 recommended).
+This is a Go project. You need Go 1.25 or later.
 
 ```bash
 git clone git@github.com:redis-performance/pubsub-sub-bench.git
