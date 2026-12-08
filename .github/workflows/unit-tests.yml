@@ -74,7 +74,10 @@ jobs:
           REDIS_REV: 58954a2c900ad7456b1e65365e450a059faee9e4
           REDIS_SHA256: 1a49de30ab86228c77fa68555ed4421e7b88e40cc27c791e0c2ae7ad74fe1873
         run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends libssl-dev openssl pkg-config
           pkg-config --atleast-version=3.5 openssl
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cd "$RUNNER_TEMP"
           curl --retry 3 -fsSL "https://codeload.github.com/redis/redis/tar.gz/$REDIS_REV" -o redis.tar.gz
           echo "$REDIS_SHA256  redis.tar.gz" | sha256sum --check
