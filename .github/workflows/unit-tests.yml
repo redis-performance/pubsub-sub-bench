@@ -82,7 +82,8 @@ jobs:
           curl --retry 3 -fsSL "https://codeload.github.com/redis/redis/tar.gz/$REDIS_REV" -o redis.tar.gz
           echo "$REDIS_SHA256  redis.tar.gz" | sha256sum --check
           tar -xzf redis.tar.gz
-          make -C "redis-$REDIS_REV" -j2 BUILD_TLS=yes MALLOC=libc redis-server redis-cli
+          make -C "redis-$REDIS_REV" -j2 BUILD_TLS=yes MALLOC=libc OPTIMIZATION=-O2 redis-server
+          make -C "redis-$REDIS_REV" -j2 BUILD_TLS=yes MALLOC=libc OPTIMIZATION=-O2 redis-cli
           echo "REDIS_SERVER=$RUNNER_TEMP/redis-$REDIS_REV/src/redis-server" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/redis-$REDIS_REV/src" >> "$GITHUB_PATH"
           openssl version
